@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/drone-runners/drone-runner-docker/engine"
@@ -14,6 +15,7 @@ import (
 	"github.com/drone-runners/drone-runner-docker/engine/resource"
 	"github.com/drone-runners/drone-runner-docker/internal/match"
 
+	"github.com/drone/drone-go/drone"
 	"github.com/drone/runner-go/client"
 	"github.com/drone/runner-go/environ/provider"
 	"github.com/drone/runner-go/handler/router"
@@ -190,9 +192,28 @@ func (c *daemonCommand) run(*kingpin.ParseContext) error {
 		).Exec,
 	}
 
+	// Wrap dispatch with build counter if max builds is configured
+	dispatch := runner.Run
+	if config.Runner.MaxBuilds > 0 {
+		// Enforce capacity=1 when max builds is set to prevent concurrent
+		// stage execution from bypassing the build limit
+		if config.Runner.Capacity > 1 {
+			logrus.WithFields(logrus.Fields{
+				"configured_capacity": config.Runner.Capacity,
+				"enforced_capacity":   1,
+				"max_builds":          config.Runner.MaxBuilds,
+			}).Warnln("capacity forced to 1 when max_builds is set to ensure runner exits after exactly N builds")
+			config.Runner.Capacity = 1
+		}
+
+		dispatch = wrapWithBuildCounter(runner.Run, config.Runner.MaxBuilds, cancel)
+		logrus.WithField("max_builds", config.Runner.MaxBuilds).
+			Infoln("runner will exit after executing max builds")
+	}
+
 	poller := &poller.Poller{
 		Client:   cli,
-		Dispatch: runner.Run,
+		Dispatch: dispatch,
 		Filter: &client.Filter{
 			Kind:    resource.Kind,
 			Type:    resource.Type,
@@ -277,6 +298,44 @@ func setupLogger(config Config) {
 	}
 	if config.Trace {
 		logrus.SetLevel(logrus.TraceLevel)
+	}
+}
+
+// wrapWithBuildCounter wraps a dispatch function with build counting logic.
+// When maxBuilds > 0 and the counter reaches the limit, it cancels the context
+// to stop the poller from requesting more builds.
+func wrapWithBuildCounter(dispatch func(context.Context, *drone.Stage) error, maxBuilds int, cancel context.CancelFunc) func(context.Context, *drone.Stage) error {
+	if maxBuilds <= 0 {
+		// No limit, return original dispatch function
+		return dispatch
+	}
+
+	buildCount := 0
+	var mu sync.Mutex
+
+	return func(ctx context.Context, stage *drone.Stage) error {
+		// Execute the build
+		err := dispatch(ctx, stage)
+
+		// Increment counter after build completes (regardless of success/failure)
+		mu.Lock()
+		buildCount++
+		currentCount := buildCount
+		mu.Unlock()
+
+		logrus.WithFields(logrus.Fields{
+			"build_number": currentCount,
+			"max_builds":   maxBuilds,
+		}).Infoln("build completed")
+
+		// Check if we've reached the limit
+		if currentCount >= maxBuilds {
+			logrus.WithField("builds_executed", currentCount).
+				Infoln("max builds reached, stopping runner")
+			cancel() // Stop the poller
+		}
+
+		return err
 	}
 }
 

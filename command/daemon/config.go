@@ -45,6 +45,7 @@ type Config struct {
 		Name        string            `envconfig:"DRONE_RUNNER_NAME"`
 		Capacity    int               `envconfig:"DRONE_RUNNER_CAPACITY" default:"2"`
 		Procs       int64             `envconfig:"DRONE_RUNNER_MAX_PROCS"`
+		MaxBuilds   int               `envconfig:"DRONE_RUNNER_MAX_BUILDS" default:"0"`
 		Environ     map[string]string `envconfig:"DRONE_RUNNER_ENVIRON"`
 		EnvFile     string            `envconfig:"DRONE_RUNNER_ENV_FILE"`
 		Secrets     map[string]string `envconfig:"DRONE_RUNNER_SECRETS"`
